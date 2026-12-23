@@ -1,0 +1,173 @@
+name: AuraGram Desktop Release (Windows x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag (e.g. v7.5.4)"
+        required: false
+        default: "v7.5.4"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    name: Build AuraGram Desktop (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    env:
+      PREPARE_PATH: "Telegram/build/prepare/prepare.py"
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Free disk space on runner
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Prepare build directories
+        run: |
+          mkdir %userprofile%\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - name: Checkout AuraGram Desktop with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          path: TBuild\auragram-desktop
+
+      - name: Compute SDK and cache key
+        shell: bash
+        run: |
+          DOCPATH=$TBUILD/auragram-desktop/docs/building-win.md
+          SDK="$(grep "SDK version" $DOCPATH | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> $GITHUB_ENV
+          echo "$(sha256sum $TBUILD/auragram-desktop/$PREPARE_PATH | awk '{ print $1 }')" >> CACHE_KEY.txt
+          echo "$SDK" >> CACHE_KEY.txt
+          echo "CACHE_KEY=$(sha256sum CACHE_KEY.txt | awk '{ print $1 }')" >> $GITHUB_ENV
+          git config --global user.email "auragram-ci@users.noreply.github.com"
+          git config --global user.name "AuraGram CI"
+
+      - uses: Eden-CI/msvc-dev-cmd@master
+        name: Setup MSVC x64 Developer Prompt
+        with:
+          arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: "14.44"
+
+      - name: Configure NuGet
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: Cache ThirdParty
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: win-x64-third-party-${{ env.CACHE_KEY }}
+          restore-keys: win-x64-third-party-
+
+      - name: Cache Libraries (win64)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: win-x64-libs-${{ env.CACHE_KEY }}
+          restore-keys: win-x64-libs-
+
+      - name: Prepare third-party libraries
+        run: |
+          set CARGO_INCREMENTAL=0
+          %TBUILD%\auragram-desktop\Telegram\build\prepare\win.bat skip-debug silent
+
+      - name: Prune intermediate build files to save disk space
+        shell: bash
+        run: bash "$TBUILD/auragram-desktop/Telegram/build/libraries_prune.sh" "$LibrariesPath" tdesktop_rust/out -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*'
+
+      - name: Configure & Build AuraGram Desktop (Release x64)
+        env:
+          API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          cd %TBUILD%\auragram-desktop\Telegram
+          set API_ARGS=-D TDESKTOP_API_TEST=ON
+          if not "%API_ID%"=="" if not "%API_HASH%"=="" set API_ARGS=-D TDESKTOP_API_ID=%API_ID% -D TDESKTOP_API_HASH=%API_HASH%
+
+          call configure.bat ^
+            x64 ^
+            %API_ARGS% ^
+            -D CMAKE_CONFIGURATION_TYPES=Release ^
+            -D CMAKE_COMPILE_WARNING_AS_ERROR=OFF ^
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+
+          cmake --build ..\out --config Release --parallel
+
+      - name: Package Portable Windows Release ZIP
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event.inputs.tag_name }}" -ne "") { "${{ github.event.inputs.tag_name }}" } elseif ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "v7.5.4" }
+          echo "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          $outDir = "$env:TBUILD\auragram-desktop\out\Release"
+          $pkgDir = "$env:GITHUB_WORKSPACE\AuraGram-Desktop-$tag-win64"
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+          if (Test-Path "$outDir\Telegram.exe") {
+            Copy-Item "$outDir\Telegram.exe" "$pkgDir\AuraGram.exe"
+          } elseif (Test-Path "$outDir\AuraGram.exe") {
+            Copy-Item "$outDir\AuraGram.exe" "$pkgDir\AuraGram.exe"
+          } else {
+            throw "Compiled executable not found in $outDir"
+          }
+          if (Test-Path "$outDir\modules") {
+            Copy-Item -Recurse "$outDir\modules" "$pkgDir\modules"
+          }
+          $zipPath = "$env:GITHUB_WORKSPACE\AuraGram-Desktop-$tag-win64.zip"
+          Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
+          echo "ZIP_PATH=$zipPath" >> $env:GITHUB_ENV
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AuraGram-Desktop-${{ env.RELEASE_TAG }}-win64
+          path: ${{ env.ZIP_PATH }}
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $notes = @"
+          ## AuraGram Desktop $tag (Windows x64 Portable)
+
+          **Privacy-first, family-safe, zero-clutter Telegram Desktop client** — built from upstream `telegramdesktop/tdesktop` and maintained by [@wmashr](https://github.com/wmashr).
+
+          ### Highlights
+          - **Custom Brave-Style Pigeon + Side-Eye Meme Icon & Full AuraGram Rebrand**
+          - **Quota-Smart Family-Safe Media Shield:** 1-on-1 DMs and group/channel avatars remain normal; unverified public group media stays paused until you click **Trust Group (24h)** (1 single Gemini AI audit of the latest 10 messages → 24h cooldown)
+          - **Offline STEM Education Fallback:** 35,234 Combined Maths, Physics, ICT & Revision 2024–2030 keywords bundled inside the binary auto-approve study groups if AI is unavailable, with a 48h safety cooldown fallback for other clean groups
+          - **Zero Clutter & Zero Tracking:** Blocks global public search, Stories, Similar Channels, Proxy Sponsors, Sponsored Channel Ads, and Premium/Stars/Gift upsells; disables telemetry & upstream auto-updater
+          - **WhatsApp-Style Secret Code Vault:** Move chats to Hidden Vault and unlock them exclusively by typing your Secret Code into the main Search Bar
+          - **Extended Folder Tabs, Unlimited Pins, Hide Phone Number, Hide Typing Status, and BYO Gemini AI Translation**
+
+          > **Note:** Zero personal Gemini API keys are bundled in this public release. Add your free key from [Google AI Studio](https://aistudio.google.com/apikey) inside **Settings → AuraGram Shield**.
+          "@
+          gh release delete $tag --yes 2>$null
+          gh release create $tag "$env:ZIP_PATH" --title "AuraGram Desktop $tag (Windows x64)" --notes "$notes"
