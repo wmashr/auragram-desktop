@@ -95,7 +95,7 @@ jobs:
       - name: Prepare third-party libraries
         run: |
           set CARGO_INCREMENTAL=0
-          %TBUILD%\auragram-desktop\Telegram\build\prepare\win.bat skip-debug silent
+          %TBUILD%\auragram-desktop\Telegram\build\prepare\win.bat silent
 
       - name: Prune intermediate build files to save disk space
         shell: bash
@@ -120,7 +120,7 @@ jobs:
 
           cmake --build ..\out --config Release --parallel
 
-      - name: Package Portable Windows Release ZIP
+      - name: Package Portable ZIP and Windows Setup Installer (.exe)
         shell: pwsh
         run: |
           $tag = if ("${{ github.event.inputs.tag_name }}" -ne "") { "${{ github.event.inputs.tag_name }}" } elseif ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "v7.5.4" }
@@ -138,15 +138,64 @@ jobs:
           if (Test-Path "$outDir\modules") {
             Copy-Item -Recurse "$outDir\modules" "$pkgDir\modules"
           }
-          $zipPath = "$env:GITHUB_WORKSPACE\AuraGram-Desktop-$tag-win64.zip"
+          $zipPath = "$env:GITHUB_WORKSPACE\AuraGram-Portable-$tag-win64.zip"
           Compress-Archive -Path "$pkgDir\*" -DestinationPath $zipPath -Force
           echo "ZIP_PATH=$zipPath" >> $env:GITHUB_ENV
 
-      - name: Upload Build Artifact
+          # Build Windows Setup Installer (.exe) using Inno Setup
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $cand = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $cand) { $iscc = Get-Item $cand }
+          }
+          if ($iscc) {
+            $iconPath = "$env:TBUILD\auragram-desktop\Telegram\Resources\art\icon256.ico"
+            $issPath = "$env:GITHUB_WORKSPACE\auragram_setup.iss"
+            @"
+          [Setup]
+          AppId={{A80B21EA-9A59-4CF7-B9D7-35E8713F60D3}
+          AppName=AuraGram Desktop
+          AppVersion=$tag
+          AppPublisher=AuraGram (@wmashr)
+          AppPublisherURL=https://wmashr.github.io/auragram/
+          DefaultDirName={autopf}\AuraGram Desktop
+          DefaultGroupName=AuraGram Desktop
+          SetupIconFile=$iconPath
+          UninstallDisplayIcon={app}\AuraGram.exe
+          Compression=lzma2
+          SolidCompression=yes
+          ArchitecturesInstallIn64BitMode=x64compatible
+          PrivilegesRequired=lowest
+          OutputDir=$env:GITHUB_WORKSPACE
+          OutputBaseFilename=AuraGram-Setup-$tag-win64
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"
+
+          [Files]
+          Source: "$pkgDir\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{group}\AuraGram Desktop"; Filename: "{app}\AuraGram.exe"
+          Name: "{autodesktop}\AuraGram Desktop"; Filename: "{app}\AuraGram.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\AuraGram.exe"; Description: "Launch AuraGram Desktop"; Flags: nowait postinstall skipifsilent
+          "@ | Set-Content -Path $issPath -Encoding UTF8
+            & $iscc.FullName $issPath
+            $setupPath = "$env:GITHUB_WORKSPACE\AuraGram-Setup-$tag-win64.exe"
+            if (Test-Path $setupPath) {
+              echo "SETUP_PATH=$setupPath" >> $env:GITHUB_ENV
+            }
+          }
+
+      - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: AuraGram-Desktop-${{ env.RELEASE_TAG }}-win64
-          path: ${{ env.ZIP_PATH }}
+          path: |
+            ${{ env.ZIP_PATH }}
+            ${{ env.SETUP_PATH }}
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -155,9 +204,13 @@ jobs:
         run: |
           $tag = $env:RELEASE_TAG
           $notes = @"
-          ## AuraGram Desktop $tag (Windows x64 Portable)
+          ## AuraGram Desktop $tag (Windows x64 Installer & Portable)
 
           **Privacy-first, family-safe, zero-clutter Telegram Desktop client** — built from upstream `telegramdesktop/tdesktop` and maintained by [@wmashr](https://github.com/wmashr).
+
+          ### Downloads
+          - **`AuraGram-Setup-$tag-win64.exe`** — Standard Windows Installer (creates Start Menu & Desktop shortcuts)
+          - **`AuraGram-Portable-$tag-win64.zip`** — Portable version (extract & run `AuraGram.exe`)
 
           ### Highlights
           - **Custom Brave-Style Pigeon + Side-Eye Meme Icon & Full AuraGram Rebrand**
@@ -170,4 +223,6 @@ jobs:
           > **Note:** Zero personal Gemini API keys are bundled in this public release. Add your free key from [Google AI Studio](https://aistudio.google.com/apikey) inside **Settings → AuraGram Shield**.
           "@
           gh release delete $tag --yes 2>$null
-          gh release create $tag "$env:ZIP_PATH" --title "AuraGram Desktop $tag (Windows x64)" --notes "$notes"
+          $files = @($env:ZIP_PATH)
+          if ($env:SETUP_PATH -and (Test-Path $env:SETUP_PATH)) { $files += $env:SETUP_PATH }
+          gh release create $tag @files --title "AuraGram Desktop $tag (Windows x64)" --notes "$notes"
