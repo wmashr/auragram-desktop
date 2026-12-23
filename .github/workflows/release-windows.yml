@@ -95,6 +95,7 @@ jobs:
       - name: Prepare third-party libraries
         run: |
           set CARGO_INCREMENTAL=0
+          set SKIP_DUMPSYMS=1
           %TBUILD%\auragram-desktop\Telegram\build\prepare\win.bat silent
 
       - name: Prune intermediate build files to save disk space
